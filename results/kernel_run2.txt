@@ -1,0 +1,9 @@
+Second run of `python -m crosslayer.kernel`, same session, a few minutes after the run saved in kernel.csv.
+      output layer  kernel matvec_bytes  1 B/weight    0.441 ms  bound  0.226 ms  x1.9
+      output layer  kernel matvec_words  1 B/weight    0.331 ms  bound  0.226 ms  x1.5
+      output layer  PyTorch FP32         4 B/weight    0.896 ms  bound  0.905 ms  x1.0
+      output layer  PyTorch FP16         2 B/weight    0.706 ms  bound  0.453 ms  x1.6
+ MLP gate, block 0  kernel matvec_bytes  1 B/weight    0.028 ms  bound  0.013 ms  x2.1
+ MLP gate, block 0  kernel matvec_words  1 B/weight    0.020 ms  bound  0.013 ms  x1.5
+ MLP gate, block 0  PyTorch FP32         4 B/weight    0.058 ms  bound  0.053 ms  x1.1
+ MLP gate, block 0  PyTorch FP16         2 B/weight    0.033 ms  bound  0.027 ms  x1.2

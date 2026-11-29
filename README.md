@@ -6,16 +6,18 @@ each layer of the stack (model, runtime, GPU kernels) interact?
 
 The project answers it by measurement, one layer at a time.
 
-A course in French that explains the prerequisites and every stage from scratch is in
-[docs/cours](docs/cours) (LaTeX, `pdflatex cours.tex`).
+The short version of the answer is in [What the five stages say together](#what-the-five-stages-say-together).
+A 5-page report is in [docs/rapport](docs/rapport/rapport.pdf), and a course in French
+that explains the prerequisites and every stage from scratch is in
+[docs/cours](docs/cours/cours.pdf).
 
 | Stage | What it does | Status |
 |---|---|---|
 | 1. Benchmark harness | time to first token, throughput and memory against batch size and context length | done, first table below |
-| 2. Profiling and roofline | split prefill from decode, compare measured latency with what the hardware allows | done, profiler table to be re-measured |
-| 3. Quantization | FP16, INT8 and 4-bit: perplexity against latency and memory | perplexity and memory done, timings pending |
-| 4. Runtimes | Hugging Face `transformers` against an inference engine | script written ([scripts/llamacpp.sh](scripts/llamacpp.sh)), not run to the end |
-| 5. One GPU kernel | a hand-written kernel compared with PyTorch | kernel written ([crosslayer/kernel.py](crosslayer/kernel.py)), not run on the GPU yet |
+| 2. Profiling and roofline | split prefill from decode, compare measured latency with what the hardware allows | done |
+| 3. Quantization | FP16, INT8 and 4-bit: perplexity against latency and memory | done |
+| 4. Runtimes | Hugging Face `transformers` against an inference engine (llama.cpp) | done |
+| 5. One GPU kernel | a hand-written CUDA kernel compared with PyTorch | done |
 
 ## The hardware, and why it shapes everything
 
@@ -28,7 +30,7 @@ that current software has started to drop it.
 | Tensor cores accelerate FP16 only: no BF16, no INT8 | NVIDIA documentation; `native bf16 False` measured on the card | models are loaded in FP16; quantized weights get no help from the tensor cores |
 | 1,134 GB/s memory bandwidth, 130 TFLOPS FP16 peak | NVIDIA datasheet; PyTorch reaches 1,031 GB/s and 102.7 TFLOP/s on the card | the two ceilings of the roofline model in stage 2 |
 | CUDA 13 removed Volta; PyTorch 2.14.1 built for CUDA 12.6 is the last official wheel with V100 kernels | PyTorch release notes; this wheel runs on the card | PyTorch is pinned and installed from a specific index |
-| vLLM dropped the card from 0.20 on, SGLang requires newer GPUs | their documentation, not tried here | llama.cpp is the planned engine for stage 4 |
+| vLLM dropped the card from 0.20 on, SGLang requires newer GPUs | their documentation, not tried here | llama.cpp is the engine of stage 4 |
 
 The exact environment of the runs is recorded in
 [results/env_v100s.txt](results/env_v100s.txt).
@@ -160,12 +162,12 @@ working; the rest of the wall-clock time, it was waiting.
 
 | batch | context | phase | wall (ms) | GPU working (ms) | share | kernels per pass |
 |---:|---:|---|---:|---:|---:|---:|
-| 1 | 128 | prefill | 34.5 | 17.7 | 51% | 1,396 |
-| 32 | 1024 | prefill | 1,484 | 1,488 | 100% | 1,226 |
-| 1 | 128 | decode | 31.9 | 7.4 | 23% | 1,339 |
-| 32 | 128 | decode | 39.3 | 12.3 | 31% | 1,311 |
-| 1 | 4096 | decode | 38.1 | 14.7 | 39% | 1,339 |
-| 32 | 4096 | decode | 41.1 | 41.7 | 100% | 1,311 |
+| 1 | 128 | prefill | 28.2 | 18.7 | 66% | 1,396 |
+| 32 | 1024 | prefill | 1,467 | 1,470 | 100% | 1,226 |
+| 1 | 128 | decode | 25.7 | 8.3 | 32% | 1,339 |
+| 32 | 128 | decode | 31.8 | 12.8 | 40% | 1,311 |
+| 1 | 4096 | decode | 30.5 | 15.8 | 52% | 1,339 |
+| 32 | 4096 | decode | 41.3 | 40.7 | 99% | 1,311 |
 
 What the two tables show:
 
@@ -174,21 +176,21 @@ What the two tables show:
   whole pass.
 - **Decode is memory-bound on paper, and overhead-bound in this runtime.** At batch 1 the
   step has to read 3.09 GB of weights, which the card can do in 3.0 ms. It takes 26 ms.
-  The profiler shows where it goes: at a context of 128 the GPU works about 7.4 ms per
+  The profiler shows where it goes: at a context of 128 the GPU works about 8.3 ms per
   step and waits the rest of the time, while the CPU prepares and launches about 1,340
-  small kernels one after the other (about 14 microseconds of waiting per kernel). The
+  small kernels one after the other (about 13 microseconds of waiting per kernel). The
   number of kernels does not depend on the batch size, which fits the constant step
   time of stage 1.
-- **Even the time the GPU does work, 7.4 ms, is 2.5 times the memory bound.** What that
+- **Even the time the GPU does work, 8.3 ms, is 2.8 times the memory bound.** What that
   gap is made of has not been measured.
-- **At batch 32 and a context of 4,096 the GPU works for the whole step** (41 ms), so
+- **At batch 32 and a context of 4,096 the GPU works for 99% of the step** (41 ms), so
   that cell is no longer limited by the CPU. The bound there is 6.7 ms.
 
-Limits of these numbers. The profiler table was measured with a first version of the
-script, which obtained the decode GPU time as the difference between two profiled runs;
-the script now reads it from a single run and the table has to be measured again. Wall
-times in that table come from 16 decode steps and are higher (30 to 41 ms) than the 26 ms
-of stage 1; the GPU working times are the part to rely on.
+Limits of these numbers. The profiler table was measured in a later session than the
+stage 1 grid, on the same card. Its wall times come from 16 decode steps and are higher
+in some cells (26 to 41 ms) than the 26 ms of stage 1; the GPU working times are the
+part to rely on. The share above 100% in one row comes from the two columns being
+measured in different runs.
 
 ### Stage 3: quantization
 
@@ -218,6 +220,133 @@ of 2,048 tokens (298,862 scored tokens), with
 - **Memory does not shrink by 2 and by 4**, because the 233-million-parameter embedding
   table (0.47 GB) is not quantized.
 
-Latency of the quantized models: not available yet. The FP16 reference on the reduced
-grid is in [results/quant_fp16.md](results/quant_fp16.md); the INT8 and 4-bit runs were
-started on the card but their results have not been retrieved.
+Latency and measured peak memory, on a reduced grid (32 new tokens, 1 warm-up run, 3
+timed runs; full tables in `results/quant_*.md`):
+
+| weights | TPOT, batch 1 (ms) | decode, batch 32 (tok/s) | TTFT, 32 × 1,024 tokens (ms) | peak memory, batch 1 (GB) |
+|---|---:|---:|---:|---:|
+| FP16 | 24.8 | 1,212 | 1,485 | 3.11 |
+| INT8 | 114.8 | 257 | 2,640 | 1.81 |
+| 4-bit | 36.5 | 674 | 1,494 | 1.26 |
+
+The first, second and last columns are at a context of 128.
+
+- **In this runtime both quantized models are slower.** A decode step takes 4.6 times
+  longer in INT8, and 1.5 times longer in 4-bit at batch 1 (1.8 times from batch 8 on,
+  47.5 ms).
+- **Prefill suffers less in 4-bit**: the same time as FP16 on a large pass (1,494 against
+  1,485 ms), 1.8 times slower in INT8.
+- **The measured peak memory confirms the saving**: 3.11 GB in FP16, 1.81 GB in INT8
+  (42% less), 1.26 GB in 4-bit (59% less).
+
+Why the quantized models are slower was not measured. It fits what stage 2 found:
+decoding here is limited by the number of kernels launched, and a quantized layer adds
+work to every matrix instead of removing any.
+
+### Stage 4: the same model in llama.cpp
+
+```bash
+bash scripts/llamacpp.sh
+```
+
+[scripts/llamacpp.sh](scripts/llamacpp.sh) builds llama.cpp for the V100 with a CUDA 12.4
+compiler installed in user space (the system compiler, CUDA 13.4, cannot target the
+card), downloads the model as GGUF files in three precisions and runs `llama-bench` and
+`llama-batched-bench`. The commit of llama.cpp is in
+[results/llamacpp/version.txt](results/llamacpp/version.txt).
+
+One sequence (`llama-bench`, 5 repetitions), next to stage 1:
+
+| runtime, weights | weights (GB) | prefill, 2,048 tokens (tok/s) | decode (tok/s) | time per token (ms) | memory bound (ms) | time / bound |
+|---|---:|---:|---:|---:|---:|---:|
+| transformers, FP16 | 3.09 | 19,750 | 39 | 25.7 | 3.0 | 8.6 |
+| llama.cpp, F16 | 3.09 | 14,485 | 183 | 5.5 | 3.0 | 1.8 |
+| llama.cpp, Q8_0 | 1.65 | 13,177 | 268 | 3.7 | 1.6 | 2.3 |
+| llama.cpp, Q4_K_M | 0.99 | 11,633 | 326 | 3.1 | 0.96 | 3.2 |
+
+Several sequences at once, decode throughput in tokens/s, context 128
+(`llama-batched-bench`, one run):
+
+| runtime, weights | batch 1 | batch 8 | batch 32 |
+|---|---:|---:|---:|
+| transformers, FP16 | 38 | 289 | 1,228 |
+| llama.cpp, F16 | 172 | 1,188 | 2,629 |
+| llama.cpp, Q8_0 | 252 | 1,288 | 2,521 |
+| llama.cpp, Q4_K_M | 301 | 1,171 | 2,477 |
+
+- **With the same FP16 weights, llama.cpp decodes 4.7 times faster at batch 1** (183
+  against 39 tokens/s), at 1.8 times the memory bound instead of 8.6.
+- **In llama.cpp, fewer bits per weight make decoding faster at batch 1**: 183, 268 and
+  326 tokens/s. This is what a memory-bound step should do, and the opposite of what
+  stage 3 measured in `transformers`.
+- **The advantage shrinks with the batch size**: 4.1 times at batch 8, 2.1 times at batch
+  32, and at batch 32 the three precisions are within 6% of each other.
+- **`transformers` is faster in prefill**: 19,750 against 14,485 tokens/s on one
+  sequence of 2,048 tokens, 22,049 against 16,471 on 32 sequences of 1,024.
+
+The comparison has limits. The quantized formats are not the same as in stage 3
+(GGUF `Q8_0` and `Q4_K_M` against bitsandbytes INT8 and NF4), and their quality was not
+measured here. `llama-bench` measures decoding from an empty context; the batched tool,
+with a 128-token prompt, gives 172 tokens/s for F16. Memory was read with `nvidia-smi`
+over the whole run of each model (4.8, 3.4 and 2.8 GB for F16, Q8_0 and Q4_K_M, with a
+34,000-token context allocated), which cannot be compared with the PyTorch figures.
+
+### Stage 5: one hand-written kernel
+
+```bash
+python -m crosslayer.kernel
+```
+
+At batch 1, decoding is a chain of matrix-vector products, and the roofline model says
+each is limited by the bytes of the matrix that must be read.
+[crosslayer/kernel.py](crosslayer/kernel.py) tests that directly: a CUDA kernel, 20 lines
+long, that multiplies a vector by a matrix stored as 8-bit integers, compared with
+PyTorch on the same matrix in FP32 and FP16. Two versions of the kernel differ only in
+how they read memory: one byte at a time, or four.
+
+The largest matrix of the model, the output layer (151,936 × 1,536), average of 200
+calls:
+
+| method | bytes per weight | time (ms) | memory bound (ms) | time / bound |
+|---|---:|---:|---:|---:|
+| PyTorch, FP32 | 4 | 0.89 | 0.91 | 1.0 |
+| PyTorch, FP16 | 2 | 0.70 | 0.45 | 1.6 |
+| kernel, one byte per read | 1 | 0.41 | 0.23 | 1.8 |
+| kernel, four bytes per read | 1 | 0.28 | 0.23 | 1.2 |
+
+- **The time of a matrix-vector product follows the bytes read**, as the model says:
+  PyTorch in FP32 sits exactly on the memory bound.
+- **The int8 kernel is 2.5 times faster than PyTorch in FP16** on this matrix (0.28
+  against 0.70 ms), and 1.6 times on an MLP matrix of 8,960 × 1,536 (0.020 against
+  0.033 ms).
+- **How the kernel reads memory matters as much as what it computes**: reading four
+  weights per access instead of one makes the same arithmetic 1.4 times faster.
+
+A second run gave 0.33 ms instead of 0.28 for the four-byte kernel on the output layer
+([results/kernel_run2.txt](results/kernel_run2.txt)); the other rows moved by less than
+9%. The kernel is an experiment on one operation: it was not put into the model, and the
+quality of this simple per-row int8 rounding was not measured on the model.
+
+## What the five stages say together
+
+Where the time goes depends on the phase. **Prefill** is limited by the arithmetic of the
+card: `transformers` reaches about 1.8 times the compute bound, and nothing tried here
+did better. **Decode** is limited, on paper, by the bytes of the weights that each token
+has to read. In `transformers` it is not: the card waits for the CPU two thirds of the
+time, and the step is 8.6 times above the bound.
+
+The layers interact, and the same choice can go in opposite directions:
+
+- **Quantization × runtime.** Storing the weights on fewer bits makes decoding 4.6 times
+  slower in `transformers` with bitsandbytes INT8, and 1.5 to 1.8 times faster in
+  llama.cpp. The model-level choice only pays where the runtime lets memory be the limit.
+- **Quantization × kernel.** A kernel written for int8 weights turns the halved bytes
+  into a product 2.5 times faster than PyTorch's FP16 one, on a card with no integer
+  tensor cores.
+- **Batch size × runtime.** Batching hides the overhead of `transformers`: its
+  disadvantage against llama.cpp falls from 4.7 times at batch 1 to 2.1 times at
+  batch 32.
+
+Where the memory goes: the weights (3.09 GB in FP16, 1.26 GB measured in 4-bit) plus a
+part that grows with batch × context, 28,672 bytes of KV cache per token and per
+sequence, up to 15.5 GB for 32 sequences of 4,096 tokens.

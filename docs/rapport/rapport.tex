@@ -1,0 +1,283 @@
+\documentclass[10pt,a4paper]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage[margin=2.3cm]{geometry}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage[hidelinks]{hyperref}
+\usepackage{caption}
+\captionsetup{font=small}
+
+\title{CrossLayerLLM: where time and memory go when a small LLM\\ is served on one Tesla V100S}
+\author{Sid Ahmed Bouamama}
+\date{29 November 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+\noindent We serve Qwen2.5-1.5B-Instruct on a single NVIDIA Tesla V100S and measure where
+latency and memory go, one layer of the stack at a time: a benchmark harness, a roofline
+model with a profiler, quantization, a second runtime, and one hand-written CUDA kernel.
+Prefill is compute-bound and runs at 1.7 to 1.9 times the roofline bound. Decoding one
+sequence is memory-bound on paper, with a bound of 3.0~ms per token, but takes 26~ms in
+Hugging Face \texttt{transformers}: the GPU works one third of the time and waits for the
+CPU to launch about 1,340 kernels per step. The layers interact. Quantization makes
+decoding 4.6 times slower in \texttt{transformers} with bitsandbytes INT8, and 1.5 to
+1.8 times faster in llama.cpp, which decodes at 1.8 times the bound. A 20-line int8
+matrix-vector kernel is 2.5 times faster than PyTorch's FP16 product on the largest
+matrix of the model, on a card with no integer tensor cores.
+\end{abstract}
+
+\section{Question and setup}
+
+The question is where time and memory go when a 1 to 3 billion parameter LLM is served on
+one GPU, and how choices made in the model (quantization, KV cache), the runtime and the
+GPU kernels interact.
+
+The card is a Tesla V100S PCIe 32~GB (Volta, compute capability 7.0) with an Intel Xeon
+Gold 6226R. Volta constrains every layer. Its tensor cores accelerate FP16 only, neither
+BF16 nor INT8. CUDA~13 removed the architecture, so PyTorch 2.14.1 built for CUDA~12.6
+is the last official wheel that runs on it, and llama.cpp has to be built with a CUDA~12
+compiler. According to their documentation, recent vLLM and SGLang no longer support the
+card; we did not try them. The software is PyTorch 2.14.1, \texttt{transformers} 5.24.1,
+bitsandbytes 0.50.2 and llama.cpp at commit \texttt{918fe46}.
+
+The model is Qwen2.5-1.5B-Instruct: 28 blocks, hidden size 1,536, grouped-query attention
+with 12 query heads and 2 key/value heads, 1.54 billion parameters, 3.09~GB in FP16. Its
+KV cache takes 28,672 bytes per token and per sequence.
+
+\section{Method}
+
+\paragraph{Harness.} A greedy generation loop written by hand times the two phases
+separately. \emph{Prefill} is one forward pass over the whole prompt; its duration is the
+time to first token (TTFT). Each further token is one \emph{decode} step over a single
+token with the KV cache; its duration is the time per output token (TPOT). Every clock
+read follows \texttt{torch.cuda.synchronize()}. Each cell of the grid (batch size
+$\times$ context length) gets 2 warm-up runs and 5 timed runs of 64 new tokens; we report
+medians. Prompts have exactly the requested length, without padding. A test checks that
+the loop returns the same tokens as \texttt{model.generate()}.
+
+\paragraph{Roofline.} A pass that performs $F$ floating-point operations and moves $M$
+bytes cannot take less than $\max(F/P,\, M/D)$, where $P$ is the peak compute rate and
+$D$ the memory bandwidth \cite{roofline,llmviewer}. We measured both on the card, with a
+large FP16 matrix product and a 4~GB copy: $P = 102.7$~TFLOP/s and $D = 1{,}031$~GB/s
+(datasheet: 130 and 1,134). $F$ and $M$ are counted from the model's shape as the least a
+pass must do: 2 FLOPs per weight and per token, $4d$ FLOPs per attended pair, every
+weight read once, the KV cache read once, and the input and output of each matrix. The
+bound is a floor, not a prediction.
+
+\paragraph{Profiler.} The PyTorch profiler records every GPU kernel run during a pass.
+The sum of their durations is the time the GPU worked; the rest of the wall-clock time,
+it waited.
+
+\paragraph{Quantization.} bitsandbytes INT8 and 4-bit NF4 \cite{llmint8,qlora}.
+Perplexity is measured on the WikiText-2 test split in non-overlapping windows of 2,048
+tokens (298,862 scored tokens).
+
+\paragraph{Second runtime.} llama.cpp, built for the card, with the same model as GGUF
+files in F16, Q8\_0 and Q4\_K\_M, measured with its own tools \texttt{llama-bench} and
+\texttt{llama-batched-bench}.
+
+\paragraph{Kernel.} A CUDA kernel computes $y = Wx$ with $W$ stored as int8 and one
+scale per row; one warp of 32 threads computes one row. Two versions differ only in how
+they read memory: one byte per load, or one 32-bit word holding four weights.
+
+\section{Results}
+
+\subsection{Time and memory against batch size and context}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{@{}rrrrrrr@{}}
+\toprule
+batch & context & TTFT (ms) & TPOT (ms) & prefill (tok/s) & decode (tok/s) & peak memory (GB) \\
+\midrule
+1  & 128   & 29    & 26.4 & 4,418  & 38    & 3.11 \\
+32 & 128   & 180   & 26.1 & 22,716 & 1,228 & 3.48 \\
+1  & 1,024 & 55    & 32.8 & 18,591 & 31    & 3.20 \\
+32 & 1,024 & 1,486 & 26.7 & 22,049 & 1,197 & 6.20 \\
+1  & 4,096 & 224   & 24.4 & 18,270 & 41    & 3.49 \\
+32 & 4,096 & 7,019 & 40.5 & 18,675 & 790   & 15.52 \\
+\bottomrule
+\end{tabular}
+\caption{\texttt{transformers}, FP16. Six of the 30 cells measured.}
+\label{tab:grid}
+\end{table}
+
+A decode step costs about 26~ms whatever the batch size, so throughput grows 32-fold from
+batch 1 to batch 32 (Table~\ref{tab:grid}). Prefill saturates near 22,000 tokens/s.
+Memory is the weights plus a part that grows with batch $\times$ context. A second run of
+the grid reproduced peak memory exactly and TTFT within 1\% in 27 of 30 cells (3\% at
+most). Some decode steps take 33~ms instead of 26; they did not fall on the same cells in
+the two runs, and their cause was not identified.
+
+\subsection{Roofline and profiler}
+
+\begin{figure}[h]
+\centering
+\includegraphics[width=0.74\linewidth]{../../results/roofline.png}
+\caption{Roofline of the card with all 60 measured points (30 cells, two phases).
+Arithmetic intensity is $F/M$; performance is $F$ divided by the measured time.}
+\label{fig:roofline}
+\end{figure}
+
+Prefill is compute-bound: for passes of 4,096 tokens or more the measured time is 1.7 to
+1.9 times the bound, and the GPU works for the whole pass. Decode is memory-bound on
+paper. At batch 1 the bound is 3.0~ms, the time to read the weights once, and the
+measured step is 8.8 times longer (Figure~\ref{fig:roofline}, Table~\ref{tab:bound}).
+
+\begin{table}[h]
+\centering
+\begin{tabular}{@{}rrlrrrrr@{}}
+\toprule
+batch & context & phase & bound (ms) & measured (ms) & ratio & GPU working (ms) & kernels \\
+\midrule
+32 & 1,024 & prefill & 864   & 1,486 & 1.7 & 1,470 & 1,226 \\
+1  & 128   & decode  & 3.0   & 26.4  & 8.8 & 8.3   & 1,339 \\
+32 & 128   & decode  & 3.2   & 26.1  & 8.2 & 12.8  & 1,311 \\
+32 & 4,096 & decode  & 6.7   & 40.5  & 6.0 & 40.7  & 1,311 \\
+\bottomrule
+\end{tabular}
+\caption{Roofline bound, measured time, and GPU working time from the profiler (measured
+in a separate session).}
+\label{tab:bound}
+\end{table}
+
+The profiler explains the gap. At batch 1 the GPU works about 8.3~ms per decode step and
+waits the rest of the time, while the CPU launches about 1,340 kernels, which leaves
+about 13 microseconds of waiting per kernel. The number of kernels does not depend on the
+batch size, which fits the constant step time. The GPU working time itself is 2.8 times
+the bound; we did not measure what that gap is made of. Only the largest cell (batch 32,
+context 4,096) keeps the GPU busy for the whole step.
+
+\subsection{Quantization}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{@{}lrrrrr@{}}
+\toprule
+        &            & peak memory & TPOT    & decode   & TTFT \\
+weights & perplexity & batch 1 (GB) & batch 1 (ms) & batch 32 (tok/s) & 32$\times$1,024 (ms) \\
+\midrule
+FP16  & 9.65  & 3.11 & 24.8  & 1,212 & 1,485 \\
+INT8  & 9.70  & 1.81 & 114.8 & 257   & 2,640 \\
+4-bit & 10.42 & 1.26 & 36.5  & 674   & 1,494 \\
+\bottomrule
+\end{tabular}
+\caption{bitsandbytes in \texttt{transformers}. Timings on a reduced grid (32 new tokens,
+3 timed runs), context 128 for the batch 1 and batch 32 columns.}
+\label{tab:quant}
+\end{table}
+
+INT8 costs 0.5\% of perplexity and saves 42\% of peak memory; 4-bit costs 8\% and saves
+59\% (Table~\ref{tab:quant}). Memory does not shrink by 2 and by 4 because the tied
+embedding table (0.47~GB) is not quantized. In this runtime both quantized models are
+slower: a decode step takes 4.6 times longer in INT8 and 1.5 to 1.8 times longer in
+4-bit. We did not measure why; it fits the profiler result, since a quantized layer adds
+work to every matrix in a step already limited by kernel launches.
+
+\subsection{A second runtime}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{@{}lrrrrrr@{}}
+\toprule
+ & & \multicolumn{3}{c}{one sequence} & \multicolumn{2}{c}{decode (tok/s)} \\
+\cmidrule(lr){3-5}\cmidrule(l){6-7}
+runtime, weights & weights (GB) & prefill (tok/s) & ms/token & time / bound & batch 8 & batch 32 \\
+\midrule
+transformers, FP16 & 3.09 & 19,750 & 25.7 & 8.6 & 289   & 1,228 \\
+llama.cpp, F16     & 3.09 & 14,485 & 5.5  & 1.8 & 1,188 & 2,629 \\
+llama.cpp, Q8\_0   & 1.65 & 13,177 & 3.7  & 2.3 & 1,288 & 2,521 \\
+llama.cpp, Q4\_K\_M & 0.99 & 11,633 & 3.1  & 3.2 & 1,171 & 2,477 \\
+\bottomrule
+\end{tabular}
+\caption{Prefill on 2,048 tokens. The bound is the time to read the weights once. Batched
+decode at a context of 128.}
+\label{tab:runtime}
+\end{table}
+
+With the same FP16 weights, llama.cpp decodes one sequence 4.7 times faster than
+\texttt{transformers}, at 1.8 times the memory bound instead of 8.6
+(Table~\ref{tab:runtime}). In llama.cpp fewer bits per weight make decoding faster (183,
+268 and 326 tokens/s), as a memory-bound step should. The advantage shrinks with the
+batch size, to 2.1 times at batch 32, where the three precisions are within 6\% of each
+other. \texttt{transformers} stays ahead in prefill.
+
+\subsection{One kernel}
+
+\begin{table}[h]
+\centering
+\begin{tabular}{@{}lrrrr@{}}
+\toprule
+method & bytes per weight & time (ms) & memory bound (ms) & time / bound \\
+\midrule
+PyTorch, FP32               & 4 & 0.89 & 0.91 & 1.0 \\
+PyTorch, FP16               & 2 & 0.70 & 0.45 & 1.6 \\
+kernel, one byte per load   & 1 & 0.41 & 0.23 & 1.8 \\
+kernel, four bytes per load & 1 & 0.28 & 0.23 & 1.2 \\
+\bottomrule
+\end{tabular}
+\caption{Matrix-vector product on the output layer ($151{,}936 \times 1{,}536$), average
+of 200 calls.}
+\label{tab:kernel}
+\end{table}
+
+The time of a matrix-vector product follows the bytes read (Table~\ref{tab:kernel}):
+PyTorch in FP32 sits on the memory bound, and the int8 kernel is 2.5 times faster than
+PyTorch in FP16 (1.6 times on an MLP matrix of $8{,}960 \times 1{,}536$). Reading four
+weights per load instead of one makes the same arithmetic 1.4 times faster. A second run
+gave 0.33~ms instead of 0.28 for the four-byte kernel.
+
+\section{How the layers interact}
+
+\paragraph{Quantization $\times$ runtime.} The same model-level choice goes in opposite
+directions: 4.6 times slower in \texttt{transformers} with bitsandbytes INT8, 1.5 to 1.8
+times faster in llama.cpp. It pays only where the runtime lets memory be the limit.
+
+\paragraph{Quantization $\times$ kernel.} On a card without integer tensor cores, a
+kernel written for int8 weights still turns the halved bytes into a faster product,
+because the product was limited by bytes and not by arithmetic.
+
+\paragraph{Batch size $\times$ runtime.} Batching hides the per-kernel overhead of
+\texttt{transformers}: its disadvantage against llama.cpp falls from 4.7 times at batch 1
+to 2.1 times at batch 32.
+
+\paragraph{Phase $\times$ everything.} Prefill and decode do not hit the same limit, so
+no single number describes a runtime: \texttt{transformers} is the faster one in prefill
+and the slower one in decode.
+
+\section{Limits}
+
+One model, one card, one run per configuration unless stated. The wait observed in decode
+was not split between kernel-launch cost and Python code. The quantized formats differ
+between runtimes (bitsandbytes INT8 and NF4 against GGUF Q8\_0 and Q4\_K\_M), and the
+quality of the GGUF files was not measured. llama.cpp was measured with its own tools,
+whose timing differs from our harness. The kernel was tested on one operation and not
+integrated in the model; the quality of its per-row rounding was not measured on the
+model.
+
+\section{Reproducibility}
+
+Code, raw results, the environment record and a course that explains every stage from
+scratch are in the repository. Each number in this report comes from a file in
+\texttt{results/}, produced by a script in \texttt{crosslayer/} or \texttt{scripts/}.
+
+\begin{thebibliography}{9}
+\bibitem{roofline} S.~Williams, A.~Waterman, D.~Patterson. Roofline: An Insightful Visual
+Performance Model for Multicore Architectures. \emph{Communications of the ACM}, 52(4),
+2009.
+\bibitem{llmviewer} Z.~Yuan, Y.~Shang et al. LLM Inference Unveiled: Survey and Roofline
+Model Insights. arXiv:2402.16363, 2024.
+\bibitem{llmint8} T.~Dettmers, M.~Lewis, Y.~Belkada, L.~Zettlemoyer. LLM.int8(): 8-bit
+Matrix Multiplication for Transformers at Scale. arXiv:2208.07339, 2022.
+\bibitem{qlora} T.~Dettmers, A.~Pagnoni, A.~Holtzman, L.~Zettlemoyer. QLoRA: Efficient
+Finetuning of Quantized LLMs. arXiv:2305.14314, 2023.
+\end{thebibliography}
+
+\end{document}

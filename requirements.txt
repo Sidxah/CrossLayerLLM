@@ -4,5 +4,6 @@ transformers==5.24.1
 accelerate==1.16.0
 bitsandbytes==0.50.2
 datasets
+cupy-cuda12x; sys_platform == "linux"
 matplotlib
 pytest
