@@ -65,8 +65,9 @@ def load_model(model_id, device, quantize=None):
     if quantize is None:
         model = AutoModelForCausalLM.from_pretrained(model_id, dtype=dtype).to(device)
     else:
-        # bitsandbytes stores the weights of the linear layers as small integers
-        # and converts them back to FP16 on the fly, at every forward pass.
+                # bitsandbytes stores the weights of the linear layers as small integers.
+        # In 4-bit they are converted back to FP16 at every forward pass; in
+        # 8-bit the product itself is done on integers.
         if quantize == "int8":
             config = BitsAndBytesConfig(load_in_8bit=True)
         else:

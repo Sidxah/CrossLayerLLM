@@ -6,13 +6,16 @@ each layer of the stack (model, runtime, GPU kernels) interact?
 
 The project answers it by measurement, one layer at a time.
 
+A course in French that explains the prerequisites and every stage from scratch is in
+[docs/cours](docs/cours) (LaTeX, `pdflatex cours.tex`).
+
 | Stage | What it does | Status |
 |---|---|---|
 | 1. Benchmark harness | time to first token, throughput and memory against batch size and context length | done, first table below |
 | 2. Profiling and roofline | split prefill from decode, compare measured latency with what the hardware allows | done, profiler table to be re-measured |
 | 3. Quantization | FP16, INT8 and 4-bit: perplexity against latency and memory | perplexity and memory done, timings pending |
-| 4. Runtimes | Hugging Face `transformers` against an inference engine | not started |
-| 5. One GPU kernel | a hand-written kernel compared with PyTorch | not started |
+| 4. Runtimes | Hugging Face `transformers` against an inference engine | script written ([scripts/llamacpp.sh](scripts/llamacpp.sh)), not run to the end |
+| 5. One GPU kernel | a hand-written kernel compared with PyTorch | kernel written ([crosslayer/kernel.py](crosslayer/kernel.py)), not run on the GPU yet |
 
 ## The hardware, and why it shapes everything
 
@@ -22,7 +25,7 @@ that current software has started to drop it.
 
 | Fact | Source | Consequence for this project |
 |---|---|---|
-| Tensor cores accelerate FP16 only: no BF16, no INT8 | NVIDIA documentation; `native bf16 False` measured on the card | models are loaded in FP16; quantization saves memory, not arithmetic |
+| Tensor cores accelerate FP16 only: no BF16, no INT8 | NVIDIA documentation; `native bf16 False` measured on the card | models are loaded in FP16; quantized weights get no help from the tensor cores |
 | 1,134 GB/s memory bandwidth, 130 TFLOPS FP16 peak | NVIDIA datasheet; PyTorch reaches 1,031 GB/s and 102.7 TFLOP/s on the card | the two ceilings of the roofline model in stage 2 |
 | CUDA 13 removed Volta; PyTorch 2.14.1 built for CUDA 12.6 is the last official wheel with V100 kernels | PyTorch release notes; this wheel runs on the card | PyTorch is pinned and installed from a specific index |
 | vLLM dropped the card from 0.20 on, SGLang requires newer GPUs | their documentation, not tried here | llama.cpp is the planned engine for stage 4 |
@@ -116,9 +119,12 @@ What the table shows:
 - **Some cells sit near 33 ms instead of 26 ms** (for example batch 1, context 1,024).
   A second run of the grid
   ([results/bench_Qwen2.5-1.5B-Instruct_cuda_run2.md](results/bench_Qwen2.5-1.5B-Instruct_cuda_run2.md))
-  reproduces TTFT and memory within 1% in every cell, but its 33 ms cells are different
-  ones. The slow steps do not depend on batch or context; their cause was not
-  identified.
+  reproduces peak memory exactly in all 30 cells and TTFT within 1% in 27 of them (at
+  most 3%, on the shortest passes). Its 33 ms cells are not the same: three scattered
+  cells in the first run, the five context-4,096 cells for batches 1 to 16 in the
+  second, measured one after the other. A given cell can be fast in one run and slow in
+  the other, but two runs cannot tell a passing disturbance from an effect of long
+  contexts. The cause was not identified.
 
 ### Stage 2: what the card allows, and where the time goes
 
@@ -168,9 +174,11 @@ What the two tables show:
   whole pass.
 - **Decode is memory-bound on paper, and overhead-bound in this runtime.** At batch 1 the
   step has to read 3.09 GB of weights, which the card can do in 3.0 ms. It takes 26 ms.
-  The profiler shows why: the GPU works about 7.4 ms per step and waits the rest of the
-  time, while the CPU prepares and launches about 1,340 small kernels one after the
-  other. That is why the step time did not change with the batch size in stage 1.
+  The profiler shows where it goes: at a context of 128 the GPU works about 7.4 ms per
+  step and waits the rest of the time, while the CPU prepares and launches about 1,340
+  small kernels one after the other (about 14 microseconds of waiting per kernel). The
+  number of kernels does not depend on the batch size, which fits the constant step
+  time of stage 1.
 - **Even the time the GPU does work, 7.4 ms, is 2.5 times the memory bound.** What that
   gap is made of has not been measured.
 - **At batch 32 and a context of 4,096 the GPU works for the whole step** (41 ms), so
@@ -196,14 +204,17 @@ NF4). Perplexity is measured on the test split of WikiText-2, in non-overlapping
 of 2,048 tokens (298,862 scored tokens), with
 [crosslayer/perplexity.py](crosslayer/perplexity.py).
 
-| weights | memory of the weights (GB) | perplexity | change |
+| weights | size of the weight tensors (GB) | perplexity | change |
 |---|---:|---:|---:|
 | FP16 | 3.09 | 9.65 | |
 | INT8 | 1.78 | 9.70 | +0.5% |
 | 4-bit | 1.12 | 10.42 | +8.0% |
 
 - **INT8 costs almost nothing in quality** and removes 42% of the weight memory.
-- **4-bit removes 64% of the weight memory for 8% more perplexity.**
+- **4-bit costs 8% more perplexity** for a weight memory about 61% smaller. The table
+  says 64% because the sizes are a sum over the weight tensors, which leaves out the
+  scale factors the 4-bit format keeps beside them (4 bytes per 64 weights, 0.08 GB by
+  calculation).
 - **Memory does not shrink by 2 and by 4**, because the 233-million-parameter embedding
   table (0.47 GB) is not quantized.
 
