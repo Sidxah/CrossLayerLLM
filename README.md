@@ -56,7 +56,8 @@ On a Mac, for development only, `pip install torch==2.14.1` then the same
 ## Stage 1: the benchmark harness
 
 ```bash
-python -m crosslayer.bench --model Qwen/Qwen2.5-1.5B-Instruct
+python -m crosslayer.bench --model Qwen/Qwen2.5-1.5B-Instruct --context 128 512 1024 2048 4096
+
 ```
 
 The whole harness is [crosslayer/bench.py](crosslayer/bench.py). It generates text with
@@ -198,7 +199,8 @@ measured in different runs.
 python -m crosslayer.perplexity                    # FP16
 python -m crosslayer.perplexity --quantize int8
 python -m crosslayer.perplexity --quantize 4bit
-python -m crosslayer.bench --quantize 4bit
+python -m crosslayer.bench --quantize 4bit --batch 1 8 32 --context 128 1024 --new-tokens 32 --warmup 1 --repeats 3 --out results/quant_4bit.csv
+
 ```
 
 The weights of the linear layers are quantized with `bitsandbytes` (8-bit, and 4-bit
@@ -226,7 +228,7 @@ timed runs; full tables in `results/quant_*.md`):
 | weights | TPOT, batch 1 (ms) | decode, batch 32 (tok/s) | TTFT, 32 × 1,024 tokens (ms) | peak memory, batch 1 (GB) |
 |---|---:|---:|---:|---:|
 | FP16 | 24.8 | 1,212 | 1,485 | 3.11 |
-| INT8 | 114.8 | 257 | 2,640 | 1.81 |
+| INT8 | 114.8 | 256 | 2,640 | 1.81 |
 | 4-bit | 36.5 | 674 | 1,494 | 1.26 |
 
 The first, second and last columns are at a context of 128.
@@ -277,18 +279,23 @@ Several sequences at once, decode throughput in tokens/s, context 128
 - **With the same FP16 weights, llama.cpp decodes 4.7 times faster at batch 1** (183
   against 39 tokens/s), at 1.8 times the memory bound instead of 8.6.
 - **In llama.cpp, fewer bits per weight make decoding faster at batch 1**: 183, 268 and
-  326 tokens/s. This is what a memory-bound step should do, and the opposite of what
-  stage 3 measured in `transformers`.
+  326 tokens/s. This is the direction a memory-bound step should take, though less than
+  in proportion: 3.1 times fewer bytes make the step 1.8 times shorter. It is the
+  opposite of what stage 3 measured in `transformers`.
 - **The advantage shrinks with the batch size**: 4.1 times at batch 8, 2.1 times at batch
   32, and at batch 32 the three precisions are within 6% of each other.
-- **`transformers` is faster in prefill**: 19,750 against 14,485 tokens/s on one
-  sequence of 2,048 tokens, 22,049 against 16,471 on 32 sequences of 1,024.
+- **`transformers` is faster in prefill, except on one short prompt**: 19,750 against
+  14,485 tokens/s on one sequence of 2,048 tokens, 22,049 against 16,471 on 32 sequences
+  of 1,024, but 4,418 against 6,332 on one sequence of 128. The passes are not the same:
+  llama.cpp cuts a prompt into passes of 512 tokens (its default) where `transformers`
+  does one pass. On a single pass of 512 tokens `transformers` is still ahead (16,271
+  against 12,705).
 
 The comparison has limits. The quantized formats are not the same as in stage 3
 (GGUF `Q8_0` and `Q4_K_M` against bitsandbytes INT8 and NF4), and their quality was not
 measured here. `llama-bench` measures decoding from an empty context; the batched tool,
 with a 128-token prompt, gives 172 tokens/s for F16. Memory was read with `nvidia-smi`
-over the whole run of each model (4.8, 3.4 and 2.8 GB for F16, Q8_0 and Q4_K_M, with a
+over the whole run of each model (5.0, 3.6 and 2.9 GB for F16, Q8_0 and Q4_K_M, with a
 34,000-token context allocated), which cannot be compared with the PyTorch figures.
 
 ### Stage 5: one hand-written kernel
@@ -314,13 +321,16 @@ calls:
 | kernel, one byte per read | 1 | 0.41 | 0.23 | 1.8 |
 | kernel, four bytes per read | 1 | 0.28 | 0.23 | 1.2 |
 
-- **The time of a matrix-vector product follows the bytes read**, as the model says:
-  PyTorch in FP32 sits exactly on the memory bound.
+- **The time of a matrix-vector product falls with the bytes read, but not in
+  proportion.** PyTorch in FP32 sits on the memory bound. In FP16, with half the bytes,
+  it is only 1.3 times faster, at 1.6 times its own bound.
 - **The int8 kernel is 2.5 times faster than PyTorch in FP16** on this matrix (0.28
-  against 0.70 ms), and 1.6 times on an MLP matrix of 8,960 × 1,536 (0.020 against
-  0.033 ms).
-- **How the kernel reads memory matters as much as what it computes**: reading four
-  weights per access instead of one makes the same arithmetic 1.4 times faster.
+  against 0.70 ms; 2.1 times in a second run), and 1.6 times on an MLP matrix of
+  8,960 × 1,536 (0.020 against 0.033 ms). Halving the bytes explains at most a factor
+  of 2; the rest comes from PyTorch's FP16 product being farther from its bound than the
+  kernel is from its own.
+- **How the kernel reads memory matters**: reading four weights per access instead of
+  one makes the same arithmetic 1.3 to 1.4 times faster.
 
 A second run gave 0.33 ms instead of 0.28 for the four-byte kernel on the output layer
 ([results/kernel_run2.txt](results/kernel_run2.txt)); the other rows moved by less than
@@ -330,23 +340,26 @@ quality of this simple per-row int8 rounding was not measured on the model.
 ## What the five stages say together
 
 Where the time goes depends on the phase. **Prefill** is limited by the arithmetic of the
-card: `transformers` reaches about 1.8 times the compute bound, and nothing tried here
-did better. **Decode** is limited, on paper, by the bytes of the weights that each token
+card: on large passes `transformers` reaches about 1.8 times the compute bound, and
+nothing tried here did better. **Decode** is limited, on paper, by the bytes of the weights that each token
 has to read. In `transformers` it is not: the card waits for the CPU two thirds of the
 time, and the step is 8.6 times above the bound.
 
 The layers interact, and the same choice can go in opposite directions:
 
-- **Quantization × runtime.** Storing the weights on fewer bits makes decoding 4.6 times
-  slower in `transformers` with bitsandbytes INT8, and 1.5 to 1.8 times faster in
-  llama.cpp. The model-level choice only pays where the runtime lets memory be the limit.
-- **Quantization × kernel.** A kernel written for int8 weights turns the halved bytes
-  into a product 2.5 times faster than PyTorch's FP16 one, on a card with no integer
-  tensor cores.
-- **Batch size × runtime.** Batching hides the overhead of `transformers`: its
-  disadvantage against llama.cpp falls from 4.7 times at batch 1 to 2.1 times at
-  batch 32.
+- **Quantization × runtime.** For one sequence, storing the weights on fewer bits makes
+  decoding 4.6 times slower in `transformers` with bitsandbytes INT8, and 1.5 to 1.8
+  times faster in llama.cpp (at batch 32 its three precisions are within 6% of each
+  other). This fits a choice that pays only where the runtime lets memory be the limit;
+  that cause was not tested.
+- **Quantization × kernel.** On the largest matrix, a kernel written for int8 weights is
+  2.1 to 2.5 times faster (two runs) than PyTorch's FP16 product, on a card with no
+  integer tensor cores.
+- **Batch size × runtime.** Batching hides the overhead of `transformers`: at a context
+  of 128, its disadvantage against llama.cpp falls from 4.5 times at batch 1 to 2.1
+  times at batch 32.
 
-Where the memory goes: the weights (3.09 GB in FP16, 1.26 GB measured in 4-bit) plus a
-part that grows with batch × context, 28,672 bytes of KV cache per token and per
-sequence, up to 15.5 GB for 32 sequences of 4,096 tokens.
+Where the memory goes: the weights (3.09 GB in FP16; the measured peak with one short
+sequence is 3.11 GB in FP16 and 1.26 GB in 4-bit) plus a part that grows with
+batch × context, of which the KV cache takes 28,672 bytes per token and per sequence.
+The measured peak reaches 15.5 GB for 32 sequences of 4,096 tokens.

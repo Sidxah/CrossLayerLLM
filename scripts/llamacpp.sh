@@ -7,7 +7,8 @@
 # compiler is newer, install one without root, for example with micromamba:
 #     micromamba create -p ~/tools/cuda12 -c nvidia/label/cuda-12.4.1 \
 #         cuda-nvcc cuda-cudart-dev cuda-cudart-static cuda-driver-dev libcublas-dev cuda-cccl cuda-nvml-dev
-set -e
+set -eo pipefail                          # a tool that fails stops the script, even in front of "| tee"
+trap 'kill $sampler 2>/dev/null' EXIT     # and the memory sampler never outlives it
 
 CUDA=${CUDA:-$HOME/tools/cuda12}            # CUDA 12 toolkit
 LLAMA=${LLAMA:-$HOME/tools/llama.cpp}       # where llama.cpp is cloned and built
@@ -18,7 +19,12 @@ mkdir -p "$OUT" "$MODELS"
 export LD_LIBRARY_PATH=$CUDA/lib:$LLAMA/build/bin:$LD_LIBRARY_PATH   # needed to link and to run
 
 # 1. Build for the V100 (architecture sm_70).
-[ -d "$LLAMA" ] || git clone --depth 1 https://github.com/ggml-org/llama.cpp "$LLAMA"
+COMMIT=918fe468dbaae80bcdaf975c1b368023f2578ead    # the commit that was measured
+if [ ! -d "$LLAMA" ]; then
+    git init -q "$LLAMA"
+    git -C "$LLAMA" fetch -q --depth 1 https://github.com/ggml-org/llama.cpp $COMMIT
+    git -C "$LLAMA" checkout -q FETCH_HEAD
+fi
 git -C "$LLAMA" log -1 --format="llama.cpp commit %H (%cd)" | tee "$OUT/version.txt"
 if [ ! -x "$LLAMA/build/bin/llama-bench" ]; then
     PATH=$CUDA/bin:$PATH cmake -S "$LLAMA" -B "$LLAMA/build" -G Ninja \
