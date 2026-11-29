@@ -1,0 +1,10 @@
+python       3.12.3
+glibc        2.39
+torch        2.14.1+cu126 | built for CUDA 12.6
+transformers 5.24.1
+gpu          Tesla V100S-PCIE-32GB | 34.1 GB | driver 580.178.04
+capability   7.0 (sm_70)
+wheel archs  sm_50 sm_60 sm_70 sm_75 sm_80 sm_86 sm_90
+native bf16  False
+OK: FP16 matmul runs on this GPU.
+cpu          Intel(R) Xeon(R) Gold 6226R CPU @ 2.90GHz
