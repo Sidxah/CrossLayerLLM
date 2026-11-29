@@ -20,7 +20,7 @@ import time
 from pathlib import Path
 
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoModelForCausalLM, AutoTokenizer, BitsAndBytesConfig
 
 # Any text works: the cost of a forward pass depends on the tensor shapes,
 # not on what the tokens say. We repeat this paragraph to reach any length.
@@ -56,13 +56,25 @@ def now(device):
     return time.perf_counter()
 
 
-def load_model(model_id, device):
+def load_model(model_id, device, quantize=None):
+    """Load the model in FP16, or with its weights quantized to "int8" or "4bit"."""
     # The V100 has tensor cores for FP16 but not for BF16, and many checkpoints
     # are stored in BF16: the dtype must be set by hand, never left on "auto".
     dtype = torch.float16 if device == "cuda" else torch.float32
     tokenizer = AutoTokenizer.from_pretrained(model_id)
-    model = AutoModelForCausalLM.from_pretrained(model_id, dtype=dtype).to(device).eval()
-    return tokenizer, model
+    if quantize is None:
+        model = AutoModelForCausalLM.from_pretrained(model_id, dtype=dtype).to(device)
+    else:
+        # bitsandbytes stores the weights of the linear layers as small integers
+        # and converts them back to FP16 on the fly, at every forward pass.
+        if quantize == "int8":
+            config = BitsAndBytesConfig(load_in_8bit=True)
+        else:
+            config = BitsAndBytesConfig(load_in_4bit=True, bnb_4bit_quant_type="nf4",
+                                        bnb_4bit_compute_dtype=torch.float16)
+        model = AutoModelForCausalLM.from_pretrained(
+            model_id, dtype=dtype, quantization_config=config, device_map={"": device})
+    return tokenizer, model.eval()
 
 
 def make_prompt(tokenizer, batch, context, device):
@@ -171,16 +183,18 @@ def main():
     parser.add_argument("--new-tokens", type=int, default=64)
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--repeats", type=int, default=5)
+    parser.add_argument("--quantize", choices=["int8", "4bit"], help="quantize the weights (default: FP16)")
     parser.add_argument("--out", type=Path, help="CSV path (default: results/bench_<model>_<device>.csv)")
     args = parser.parse_args()
 
     device = pick_device()
-    tokenizer, model = load_model(args.model, device)
+    tokenizer, model = load_model(args.model, device, args.quantize)
     device_name = torch.cuda.get_device_name(0) if device == "cuda" else device
-    dtype = str(model.dtype).removeprefix("torch.")
+    dtype = args.quantize or str(model.dtype).removeprefix("torch.")
     print(f"{args.model} on {device_name}, {dtype}, weights {model.get_memory_footprint() / 1e9:.2f} GB")
 
-    out = args.out or Path("results") / f"bench_{args.model.split('/')[-1]}_{device}.csv"
+    suffix = f"_{args.quantize}" if args.quantize else ""
+    out = args.out or Path("results") / f"bench_{args.model.split('/')[-1]}_{device}{suffix}.csv"
     out.parent.mkdir(parents=True, exist_ok=True)
 
     rows = []

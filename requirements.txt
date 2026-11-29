@@ -1,4 +1,8 @@
 # Install PyTorch FIRST, from the right index (see README): on a Tesla V100 the
 # default PyPI wheel has no kernels for the card.
 transformers==5.24.1
+accelerate==1.16.0
+bitsandbytes==0.50.2
+datasets
+matplotlib
 pytest

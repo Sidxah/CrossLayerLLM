@@ -1,0 +1,4 @@
+model,dtype,weights_gb,perplexity,tokens
+Qwen/Qwen2.5-1.5B-Instruct,float16,3.08742912,9.649342246594871,298862
+Qwen/Qwen2.5-1.5B-Instruct,int8,1.777233408,9.701496916745421,298862
+Qwen/Qwen2.5-1.5B-Instruct,4bit,1.122135552,10.417091688962628,298862

@@ -9,8 +9,8 @@ The project answers it by measurement, one layer at a time.
 | Stage | What it does | Status |
 |---|---|---|
 | 1. Benchmark harness | time to first token, throughput and memory against batch size and context length | done, first table below |
-| 2. Profiling and roofline | split prefill from decode, compare measured latency with what the hardware allows | not started |
-| 3. Quantization | FP16, INT8 and 4-bit: perplexity against latency and memory | not started |
+| 2. Profiling and roofline | split prefill from decode, compare measured latency with what the hardware allows | done, profiler table to be re-measured |
+| 3. Quantization | FP16, INT8 and 4-bit: perplexity against latency and memory | perplexity and memory done, timings pending |
 | 4. Runtimes | Hugging Face `transformers` against an inference engine | not started |
 | 5. One GPU kernel | a hand-written kernel compared with PyTorch | not started |
 
@@ -23,7 +23,7 @@ that current software has started to drop it.
 | Fact | Source | Consequence for this project |
 |---|---|---|
 | Tensor cores accelerate FP16 only: no BF16, no INT8 | NVIDIA documentation; `native bf16 False` measured on the card | models are loaded in FP16; quantization saves memory, not arithmetic |
-| 1,134 GB/s memory bandwidth, 130 TFLOPS FP16 peak | NVIDIA datasheet, not measured yet | the two ceilings of the roofline model in stage 2 |
+| 1,134 GB/s memory bandwidth, 130 TFLOPS FP16 peak | NVIDIA datasheet; PyTorch reaches 1,031 GB/s and 102.7 TFLOP/s on the card | the two ceilings of the roofline model in stage 2 |
 | CUDA 13 removed Volta; PyTorch 2.14.1 built for CUDA 12.6 is the last official wheel with V100 kernels | PyTorch release notes; this wheel runs on the card | PyTorch is pinned and installed from a specific index |
 | vLLM dropped the card from 0.20 on, SGLang requires newer GPUs | their documentation, not tried here | llama.cpp is the planned engine for stage 4 |
 
@@ -113,6 +113,100 @@ What the table shows:
 - **Memory is the weights plus a part that grows with batch × context**: 3.1 GB for one
   short sequence, 15.5 GB for 32 sequences of 4,096 tokens.
 - **Only the largest cell slows decoding** (40.5 ms at batch 32, context 4,096).
-- **Some cells sit near 33 ms instead of 26 ms** (for example batch 1, context 1,024)
-  with no pattern in batch or context. This is a single run; the cause is not known yet
-  and the grid has to be repeated before reading anything into it.
+- **Some cells sit near 33 ms instead of 26 ms** (for example batch 1, context 1,024).
+  A second run of the grid
+  ([results/bench_Qwen2.5-1.5B-Instruct_cuda_run2.md](results/bench_Qwen2.5-1.5B-Instruct_cuda_run2.md))
+  reproduces TTFT and memory within 1% in every cell, but its 33 ms cells are different
+  ones. The slow steps do not depend on batch or context; their cause was not
+  identified.
+
+### Stage 2: what the card allows, and where the time goes
+
+```bash
+python -m crosslayer.roofline --bench results/bench_Qwen2.5-1.5B-Instruct_cuda.csv
+python -m crosslayer.breakdown
+```
+
+**The roofline model** ([crosslayer/roofline.py](crosslayer/roofline.py)). A forward pass
+that needs F floating-point operations and moves M bytes cannot take less than
+max(F / peak, M / bandwidth). The two ceilings were measured on the card with one large
+FP16 matrix product and one large copy: **102.7 TFLOP/s** and **1,031 GB/s**. F and M are
+counted from the shape of the model, as the least a pass has to do. The bound is a floor,
+not a prediction: a measured time close to it means that ceiling limits the pass, a
+measured time far above it means the time goes elsewhere.
+
+![Roofline of the V100S with every measured cell](results/roofline.png)
+
+| batch | context | phase | larger term | bound (ms) | measured (ms) | measured / bound |
+|---:|---:|---|---|---:|---:|---:|
+| 32 | 128 | prefill | compute | 105 | 180 | 1.7 |
+| 32 | 1024 | prefill | compute | 864 | 1,486 | 1.7 |
+| 32 | 4096 | prefill | compute | 3,793 | 7,019 | 1.9 |
+| 1 | 128 | decode | memory | 3.0 | 26.4 | 8.8 |
+| 32 | 128 | decode | memory | 3.2 | 26.1 | 8.2 |
+| 32 | 4096 | decode | memory | 6.7 | 40.5 | 6.0 |
+
+All 60 rows are in [results/roofline.csv](results/roofline.csv).
+
+**The profiler** ([crosslayer/breakdown.py](crosslayer/breakdown.py)) records every GPU
+kernel that runs during a pass. Summing their durations gives the time the GPU was
+working; the rest of the wall-clock time, it was waiting.
+
+| batch | context | phase | wall (ms) | GPU working (ms) | share | kernels per pass |
+|---:|---:|---|---:|---:|---:|---:|
+| 1 | 128 | prefill | 34.5 | 17.7 | 51% | 1,396 |
+| 32 | 1024 | prefill | 1,484 | 1,488 | 100% | 1,226 |
+| 1 | 128 | decode | 31.9 | 7.4 | 23% | 1,339 |
+| 32 | 128 | decode | 39.3 | 12.3 | 31% | 1,311 |
+| 1 | 4096 | decode | 38.1 | 14.7 | 39% | 1,339 |
+| 32 | 4096 | decode | 41.1 | 41.7 | 100% | 1,311 |
+
+What the two tables show:
+
+- **Prefill is compute-bound, as the model says.** Once a pass holds 4,096 tokens or
+  more, the measured time is 1.7 to 1.9 times the compute bound, and the GPU works for the
+  whole pass.
+- **Decode is memory-bound on paper, and overhead-bound in this runtime.** At batch 1 the
+  step has to read 3.09 GB of weights, which the card can do in 3.0 ms. It takes 26 ms.
+  The profiler shows why: the GPU works about 7.4 ms per step and waits the rest of the
+  time, while the CPU prepares and launches about 1,340 small kernels one after the
+  other. That is why the step time did not change with the batch size in stage 1.
+- **Even the time the GPU does work, 7.4 ms, is 2.5 times the memory bound.** What that
+  gap is made of has not been measured.
+- **At batch 32 and a context of 4,096 the GPU works for the whole step** (41 ms), so
+  that cell is no longer limited by the CPU. The bound there is 6.7 ms.
+
+Limits of these numbers. The profiler table was measured with a first version of the
+script, which obtained the decode GPU time as the difference between two profiled runs;
+the script now reads it from a single run and the table has to be measured again. Wall
+times in that table come from 16 decode steps and are higher (30 to 41 ms) than the 26 ms
+of stage 1; the GPU working times are the part to rely on.
+
+### Stage 3: quantization
+
+```bash
+python -m crosslayer.perplexity                    # FP16
+python -m crosslayer.perplexity --quantize int8
+python -m crosslayer.perplexity --quantize 4bit
+python -m crosslayer.bench --quantize 4bit
+```
+
+The weights of the linear layers are quantized with `bitsandbytes` (8-bit, and 4-bit
+NF4). Perplexity is measured on the test split of WikiText-2, in non-overlapping windows
+of 2,048 tokens (298,862 scored tokens), with
+[crosslayer/perplexity.py](crosslayer/perplexity.py).
+
+| weights | memory of the weights (GB) | perplexity | change |
+|---|---:|---:|---:|
+| FP16 | 3.09 | 9.65 | |
+| INT8 | 1.78 | 9.70 | +0.5% |
+| 4-bit | 1.12 | 10.42 | +8.0% |
+
+- **INT8 costs almost nothing in quality** and removes 42% of the weight memory.
+- **4-bit removes 64% of the weight memory for 8% more perplexity.**
+- **Memory does not shrink by 2 and by 4**, because the 233-million-parameter embedding
+  table (0.47 GB) is not quantized.
+
+Latency of the quantized models: not available yet. The FP16 reference on the reduced
+grid is in [results/quant_fp16.md](results/quant_fp16.md); the INT8 and 4-bit runs were
+started on the card but their results have not been retrieved.
