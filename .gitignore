@@ -3,3 +3,4 @@ __pycache__/
 .pytest_cache/
 .research/
 .DS_Store
+docs/cours/

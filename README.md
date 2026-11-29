@@ -7,9 +7,7 @@ each layer of the stack (model, runtime, GPU kernels) interact?
 The project answers it by measurement, one layer at a time.
 
 The short version of the answer is in [What the five stages say together](#what-the-five-stages-say-together).
-A 5-page report is in [docs/rapport](docs/rapport/rapport.pdf), and a course in French
-that explains the prerequisites and every stage from scratch is in
-[docs/cours](docs/cours/cours.pdf).
+A 5-page report is in [docs/rapport](docs/rapport/rapport.pdf).
 
 | Stage | What it does | Status |
 |---|---|---|
